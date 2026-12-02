@@ -25,6 +25,7 @@ def page_context():
         can_handover=can_handover,
         handover_note=handover_note,
         blockers=blockers,
+        drills=STORE.drills(),
         events=STORE.events(),
     )
 
@@ -130,6 +131,23 @@ def device_auto():
         flash("未知的自动动作", "error")
         return redirect(url_for("index"))
     return _run(actions[kind])
+
+
+@app.post("/drill/start")
+def drill_start():
+    return _run(lambda: STORE.start_drill(
+        request.form.get("client", ""), request.form.get("ip", "")))
+
+
+@app.post("/drill/link")
+def drill_link():
+    connected = request.form.get("connected", "1") == "1"
+
+    def act():
+        r = STORE.set_drill_link(connected)
+        return {"ok": True, "message": r["message"]}
+
+    return _run(act)
 
 
 @app.post("/reset")

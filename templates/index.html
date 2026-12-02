@@ -29,6 +29,15 @@ h2 { font-size:15px; margin:0 0 10px; color:var(--blue); }
 .pill.reservation { background:#713f12; color:#fde68a; }
 .pill.lease { background:#14532d; color:#bbf7d0; }
 .pill.offer { background:#1e3a8a; color:#bfdbfe; }
+.pill.running { background:#14532d; color:#bbf7d0; }
+.pill.ended { background:#3f1d1d; color:#fca5a5; }
+.pill.done { background:#14532d; color:#bbf7d0; }
+.pill.failed { background:#7f1d1d; color:#fecaca; }
+.pill.skipped { background:#334155; color:#94a3b8; }
+.pill.online { background:#14532d; color:#bbf7d0; }
+.pill.offline { background:#7f1d1d; color:#fecaca; }
+.pill.usable { background:#14532d; color:#bbf7d0; }
+.pill.usable-no { background:#3f1d1d; color:#fca5a5; }
 form { margin:0; }
 label { display:block; font-size:12px; color:var(--muted); margin:8px 0 3px; }
 input { width:100%; padding:7px 9px; border-radius:6px; border:1px solid var(--line);
@@ -132,6 +141,7 @@ details summary { cursor:pointer; color:var(--muted); }
           <div><input name="seconds" value="300" placeholder="300"></div>
           <button>推进</button>
         </div>
+        <p class="note">快进会在同一事务内办完途中所有到点的自动续租，切分步长不影响结果；有进行中的演练时单次最多 7200 秒（2 小时）。</p>
       </form>
     </div>
 
@@ -269,6 +279,81 @@ details summary { cursor:pointer; color:var(--muted); }
   </div>
 
   <div class="card" style="margin-top:16px">
+    <h2>5. 定时续租演练（选一笔有效租约）</h2>
+    <p class="note">启用后按租约<b>当前剩余时长</b>在 1/2 与 7/8 两个时点（向上取整到秒）自动续租；撞上到期时刻先判地址失效。断线时续租失败且不重排，连通后按现有续租规则办理（退池段仍受交接时刻限制）；只有租约被延长，才从办理时刻按新时长重排。租约释放 / 到期 / 原地址易主即结束，旧演练不会续到重新发放的新租约。演练中单次快进最多 7200 秒。</p>
+    <form method="post" action="{{ url_for('drill_start') }}">
+      <div class="row">
+        <div><label>终端名</label><input name="client" value="dev-a" placeholder="dev-a"></div>
+        <div><label>有效租约地址</label><input name="ip" placeholder="192.0.2.20"></div>
+        <div style="flex:0 1 auto"><button style="margin-top:22px">启用定时续租</button></div>
+      </div>
+    </form>
+
+    {% if drills %}
+    <hr>
+    {% for d in drills %}
+    <div class="banner {{ 'ready' if d.status == 'running' else 'blocked' }}">
+      <div class="row" style="align-items:center">
+        <span class="pill {{ d.status }}">演练 #{{ d.id }} {{ d.status_text }}</span>
+        <b class="mono">{{ d.ip_text }}</b>
+        <span>{{ d.client }}</span>
+        <span class="pill {{ 'online' if d.connected else 'offline' }}">{{ '已连接 DHCP' if d.connected else '已断开 DHCP' }}</span>
+        {% if d.status == 'running' %}
+        <form method="post" action="{{ url_for('drill_link') }}">
+          <input type="hidden" name="connected" value="{{ '0' if d.connected else '1' }}">
+          <button class="{{ 'danger' if d.connected else 'good' }}" style="padding:3px 10px">
+            {{ '模拟断开' if d.connected else '模拟恢复' }}
+          </button>
+        </form>
+        {% endif %}
+      </div>
+      <div class="kv" style="margin-top:8px">
+        启用时刻 <b class="mono">{{ d.started_text }}</b>
+        {% if d.status == 'ended' %}
+          ｜结束时刻 <b class="mono">{{ d.ended_text }}</b> ｜原因 <b>{{ d.end_reason_text }}</b>
+        {% endif %}
+      </div>
+      <div class="kv" style="margin-top:6px">
+        原地址是否还可用：
+        {% if d.address_gone %}
+          <span class="pill usable-no">已易主（重新发放）</span>
+        {% elif d.address_usable %}
+          <span class="pill usable">可用</span>
+        {% else %}
+          <span class="pill usable-no">不可用（已到期 / 失效）</span>
+        {% endif %}
+        {% if d.expires_text %}｜当前到期时刻 <b class="mono">{{ d.expires_text }}</b>{% endif %}
+      </div>
+      {% if d.latest %}
+      <div class="kv" style="margin-top:6px">
+        最近自动续租：<b class="mono">{{ d.latest.due_text }}</b>（{{ d.latest.stage_text }} 时点）
+        ｜结果 <span class="pill {{ d.latest.status }}">{{ d.latest.status_text }} · {{ d.latest.result_text }}</span>
+        <div class="note" style="white-space:pre-wrap">{{ d.latest.detail }}</div>
+      </div>
+      {% else %}
+      <div class="note" style="margin-top:6px">尚无已办理的自动续租。</div>
+      {% endif %}
+
+      <table style="margin-top:8px">
+        <tr><th>时点</th><th>计划续租时刻</th><th>状态</th><th>结果</th><th>说明</th></tr>
+        {% for a in d.attempts %}
+        <tr>
+          <td>{{ a.stage_text }}</td>
+          <td class="mono">{{ a.due_text }}</td>
+          <td><span class="pill {{ a.status }}">{{ a.status_text }}</span></td>
+          <td>{{ a.result_text }}</td>
+          <td class="note">{{ a.detail }}</td>
+        </tr>
+        {% endfor %}
+      </table>
+    </div>
+    {% endfor %}
+    {% else %}
+    <p class="empty" style="margin-top:10px">还没有演练。先在“模拟终端”申请并确认一笔有效租约，再在这里启用。</p>
+    {% endif %}
+  </div>
+
+  <div class="card" style="margin-top:16px">
     <h2>租约表</h2>
     {% if leases %}
     <table>
@@ -314,6 +399,9 @@ details summary { cursor:pointer; color:var(--muted); }
         <li>退池登记即生效：区间内停止新预留、新申请和新确认（旧预留同样不可确认）。</li>
         <li>既有租约继续有效，续租最多延到交接时刻；区间外照常办理。</li>
         <li>区间内仍有占用的租约或邀约时列出地址并拒绝交接；全部释放或到期后才可交接。</li>
+        <li>定时续租按剩余时长的 1/2、7/8（向上取整到秒）尝试；撞到期时刻先判地址失效。</li>
+        <li>断线尝试失败且不重排；连通后按现有规则办理，退池段续租仍封顶到交接时刻；只有真正延长才从办理时刻重排。</li>
+        <li>租约释放 / 到期 / 原地址易主即结束演练，旧演练不续新租约；演练中单次快进 ≤ 7200 秒。</li>
         <li>所有写操作串行事务，确认 / 续租与退池交错时以先提交者的状态为准。</li>
       </ul>
     </div>

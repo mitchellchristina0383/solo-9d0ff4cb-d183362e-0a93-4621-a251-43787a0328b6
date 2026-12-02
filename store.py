@@ -14,7 +14,22 @@
     - 区间外照常办理。
 * 区间内仍有未到期的租约或邀约时，网页列出这些占用地址并拒绝交接；
   全部释放或到期后（时钟推进到其到期之后）才显示可交接。
+
+定时续租演练（``drills`` / ``drill_attempts``）：
+
+* 对一笔当前有效的租约启用演练后，按租约**当前剩余时长**在 1/2 与 7/8
+  两个时点各排一次自动续租，时点向上取整到秒；排到到期时刻上的尝试不执行，
+  先判地址失效并结束演练。
+* 网页可模拟终端与 DHCP 服务断开 / 恢复：断开期间到点的尝试记为失败，
+  不重排；恢复后到点的尝试走与手动续租完全相同的规则，退池段内仍受交接时刻
+  封顶。只有续租确实把到期时刻推后，才从办理时刻按新租期重排两个尝试。
+* 租约释放、到期或原地址被重新发给别人（租期代号 gen 变化）时演练结束；
+  旧演练靠 (ip, gen) 绑定自己那一笔租约，永远不会续到后来的新租约上。
+* 快进（tick）在同一个写事务内依次办完途中所有到点的尝试，因此把同一段
+  时间切成不同步长快进，续租时刻与到期结果完全一致；演练进行中单次快进
+  最多 7200 秒（2 小时）。
 """
+import math
 import re
 import sqlite3
 import threading
@@ -38,6 +53,44 @@ T_RENEW_CAPPED = "renew_capped"
 T_OFFER_OK = "offer_ok"
 T_RELEASE_OK = "release_ok"
 
+# 定时续租演练
+DRILL_RUNNING = "running"
+DRILL_ENDED = "ended"
+
+# 单次尝试的处置结果
+ATT_PENDING = "pending"     # 已排期，未到点
+ATT_DONE = "done"           # 已办理（续租成功，含未延长的情况）
+ATT_FAILED = "failed"       # 断线 / 规则拒绝等
+ATT_SKIPPED = "skipped"     # 演练结束时还没排到，作废
+# 尝试失败 / 结束原因
+ATT_FAIL_DISCONNECTED = "disconnected"
+ATT_FAIL_RULE = "rule_error"
+END_EXPIRED = "expired"
+END_RELEASED = "released"
+END_REGRANTED = "regranted"
+
+MAX_TICK_WITH_DRILL = 7200  # 演练进行中单次快进最多两小时
+
+ATTEMPT_STATUS_TEXT = {
+    ATT_PENDING: "待执行",
+    ATT_DONE: "已续租",
+    ATT_FAILED: "失败",
+    ATT_SKIPPED: "已作废",
+}
+ATTEMPT_RESULT_TEXT = {
+    T_RENEW_OK: "续租成功",
+    T_RENEW_CAPPED: "续租成功（封顶交接时刻）",
+    ATT_FAIL_DISCONNECTED: "断线失败",
+    ATT_FAIL_RULE: "规则拒绝",
+    END_EXPIRED: "撞上到期时刻，地址失效",
+    END_REGRANTED: "原地址已重新发放",
+}
+END_REASON_TEXT = {
+    END_EXPIRED: "租约到期，地址失效",
+    END_RELEASED: "终端释放租约",
+    END_REGRANTED: "原地址重新发放给新租约",
+}
+
 DEFAULT_CONFIG = {
     "pool_start": str(DEFAULT_POOL_START),
     "pool_size": str(DEFAULT_POOL_SIZE),
@@ -60,7 +113,8 @@ CREATE TABLE IF NOT EXISTS leases (
     expires_at INTEGER NOT NULL,
     lease_until INTEGER NOT NULL,
     client TEXT NOT NULL,
-    note TEXT NOT NULL DEFAULT ''
+    note TEXT NOT NULL DEFAULT '',
+    gen INTEGER NOT NULL DEFAULT 1   -- 同地址每次重新授予递增，演练据此绑定自己那一笔
 );
 CREATE TABLE IF NOT EXISTS reservations (
     ip INTEGER PRIMARY KEY,
@@ -73,6 +127,33 @@ CREATE TABLE IF NOT EXISTS events (
     kind TEXT NOT NULL,
     ip INTEGER,
     detail TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS drills (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ip INTEGER NOT NULL,
+    gen INTEGER NOT NULL,
+    client TEXT NOT NULL,
+    status TEXT NOT NULL,         -- running | ended
+    connected INTEGER NOT NULL DEFAULT 1,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    end_reason TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS drill_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    drill_id INTEGER NOT NULL,
+    stage TEXT NOT NULL,          -- half | seven_eighth
+    due_at INTEGER NOT NULL,
+    status TEXT NOT NULL,         -- pending | done | failed | skipped
+    result TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    UNIQUE(drill_id, id)
+);
+-- 每个 IP 的“租期代号”来源：租约删除（释放）后也不回卷，
+-- 保证同一地址重新发放时 gen 一定大于旧租约，旧演练无法误续新租约。
+CREATE TABLE IF NOT EXISTS ip_gens (
+    ip INTEGER PRIMARY KEY,
+    gen INTEGER NOT NULL
 );
 """
 
@@ -147,6 +228,10 @@ class Store:
         self._seed_clock = int(time.time() if default_clock is None else default_clock)
         conn = self._conn()
         conn.executescript(SCHEMA)
+        # 旧库迁移：leases.gen 与演练表（演练表已由 CREATE TABLE IF NOT EXISTS 建好）
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(leases)").fetchall()}
+        if "gen" not in cols:
+            conn.execute("ALTER TABLE leases ADD COLUMN gen INTEGER NOT NULL DEFAULT 1")
         if conn.execute("SELECT value FROM config WHERE key='clock'").fetchone() is None:
             for key, value in DEFAULT_CONFIG.items():
                 conn.execute(
@@ -200,6 +285,27 @@ class Store:
         conn.execute(
             "INSERT INTO events(at, kind, ip, detail) VALUES(?,?,?,?)",
             (int(at), kind, ip, detail))
+
+    def _next_gen(self, conn, ip):
+        """同地址每次重新授予（新邀约 / 新租约）递增租期代号。
+
+        代号存在独立的 ip_gens 表里，租约被删除（释放）也不回卷，
+        因此“释放后原地址重新发放”的新租约 gen 必定大于旧租约。
+        """
+        row = conn.execute("SELECT gen FROM ip_gens WHERE ip=?", (ip,)).fetchone()
+        gen = (row["gen"] + 1) if row is not None else 1
+        conn.execute(
+            "INSERT OR REPLACE INTO ip_gens(ip, gen) VALUES(?,?)", (ip, gen))
+        return gen
+
+    def _insert_lease(self, conn, ip, state, expires_at, client, note):
+        """写入一笔新租约 / 邀约并递增 gen（续租只 UPDATE，不动 gen）。"""
+        gen = self._next_gen(conn, ip)
+        conn.execute(
+            "INSERT OR REPLACE INTO leases(ip, state, expires_at, lease_until, "
+            "client, note, gen) VALUES(?,?,?,?,?,?,?)",
+            (ip, state, expires_at, expires_at, client, note, gen))
+        return gen
 
     @property
     def clock(self):
@@ -465,13 +571,32 @@ class Store:
         if seconds < 0:
             raise RuleError("演练时钟只能向前推进")
         with self.tx() as conn:
-            now = int(self.cfg("clock")) + seconds
-            self._set(conn, "clock", now)
-            # 过期的邀约自动失效（邀约只是短期占位，不产生租约）
-            conn.execute(
-                "DELETE FROM leases WHERE state='offered' AND expires_at<=?", (now,))
-            self._event(conn, now, "tick", None, "演练时钟推进 %d 秒" % seconds)
-        return now
+            start = int(self.cfg("clock"))
+            target = start + seconds
+            running = conn.execute(
+                "SELECT 1 FROM drills WHERE status=?", (DRILL_RUNNING,)).fetchone()
+            if running is not None and seconds > MAX_TICK_WITH_DRILL:
+                raise RuleError("演练进行中单次快进最多 %d 秒（2 小时），"
+                                "请分多次推进" % MAX_TICK_WITH_DRILL)
+            # 只清理“快进开始时就已过期”的邀约。BEGIN IMMEDIATE 之后别的终端
+            # 新提交的邀约基于推进后的时钟，不能被本次快进误删，否则并发申请会
+            # 被静默吞掉（对方只能看到快进前或快进后的完整状态）。
+            stale_offers = [r["ip"] for r in conn.execute(
+                "SELECT ip FROM leases WHERE state='offered' AND expires_at<=?",
+                (start,)).fetchall()]
+            # 途中到点的续租尝试在同一事务内按时刻依次办完，
+            # 保证不同快进步长得到完全相同的续租时刻与到期结果。
+            self._process_drill_window(conn, target)
+            self._expire_drills(conn, target)
+            self._set(conn, "clock", target)
+            if stale_offers:
+                conn.execute(
+                    "DELETE FROM leases WHERE state='offered' "
+                    "AND ip IN (%s)" % ",".join("?" * len(stale_offers)),
+                    stale_offers)
+            self._event(conn, target, "tick", None,
+                        "演练时钟推进 %d 秒" % seconds)
+        return target
 
     def _pick_free(self, conn, now):
         start, end = self.pool()
@@ -514,11 +639,8 @@ class Store:
                 raise RuleError("%s 已预留给 %s" % (fmt_ipv4(ip), res["client"]))
             # 邀约最多占用 min(租期, 300) 秒，之后自动失效
             expiry = now + min(int(self.cfg("lease_seconds")), OFFER_SECONDS)
-            conn.execute(
-                "INSERT OR REPLACE INTO leases(ip, state, expires_at, lease_until, "
-                "client, note) VALUES(?,?,?,?,?,?)",
-                (ip, "offered", expiry, expiry, client,
-                 "预留设备" if res else "新申请"))
+            self._insert_lease(conn, ip, "offered", expiry, client,
+                               "预留设备" if res else "新申请")
             self._event(conn, now, T_OFFER_OK, ip, "%s 申请到邀约" % client)
             return {"ok": True, "type": T_OFFER_OK, "ip": ip,
                     "message": "申请成功：%s 获得邀约，请在 %s 前确认"
@@ -567,11 +689,8 @@ class Store:
 
     def _grant(self, conn, client, ip, now, res, from_offer):
         expiry = now + int(self.cfg("lease_seconds"))
-        conn.execute(
-            "INSERT OR REPLACE INTO leases(ip, state, expires_at, lease_until, "
-            "client, note) VALUES(?,?,?,?,?,?)",
-            (ip, "active", expiry, expiry, client,
-             "预留设备" if res else ("由邀约确认" if from_offer else "")))
+        self._insert_lease(conn, ip, "active", expiry, client,
+                           "预留设备" if res else ("由邀约确认" if from_offer else ""))
         self._event(conn, now, T_CONFIRM_OK, ip, "%s 确认租约" % client)
         return {"ok": True, "type": T_CONFIRM_OK, "ip": ip,
                 "message": "确认成功：%s 租约至 %s"
@@ -582,46 +701,54 @@ class Store:
         ip = ipv4_prefix(ip_raw)
         with self.tx() as conn:
             now = int(self.cfg("clock"))
-            lease = conn.execute("SELECT * FROM leases WHERE ip=?", (ip,)).fetchone()
-            if lease is None:
-                raise RuleError("%s 没有租约" % fmt_ipv4(ip))
-            if lease["client"] != client:
-                raise RuleError("%s 的租约属于 %s，不能由 %s 续租"
-                                % (fmt_ipv4(ip), lease["client"], client))
-            if lease["expires_at"] <= now:
-                raise RuleError("%s 的租约已于 %s 到期，需重新确认"
-                                % (fmt_ipv4(ip), from_epoch(lease["expires_at"])))
-            if lease["state"] != "active":
-                raise RuleError("%s 尚未确认，请先确认邀约" % fmt_ipv4(ip))
+            return self._renew_locked(conn, client, ip, now)
 
-            duration = int(self.cfg("lease_seconds"))
-            new_expiry = now + duration
-            capped = False
-            handover = None
-            if self.in_retire_range(ip):
-                # 退池生效后：续租最多延到交接时刻
-                handover = int(self.cfg("retire_handover"))
-                if new_expiry > handover:
-                    new_expiry = handover
-                    capped = True
-            if new_expiry <= lease["expires_at"]:
-                reason = ("（最多延到交接时刻 %s）" % from_epoch(handover)
-                          if handover is not None else "")
-                return {"ok": True, "type": T_RENEW_OK, "ip": ip,
-                        "message": "续租未延长：%s 租约仍至 %s%s"
-                        % (fmt_ipv4(ip), from_epoch(lease["expires_at"]), reason)}
-            conn.execute(
-                "UPDATE leases SET expires_at=?, lease_until=? WHERE ip=?",
-                (new_expiry, new_expiry, ip))
-            self._event(conn, now, T_RENEW_CAPPED if capped else T_RENEW_OK, ip,
-                        "%s 续租至 %s%s"
-                        % (client, from_epoch(new_expiry),
-                           "（止于交接时刻）" if capped else ""))
-            return {"ok": True, "type": T_RENEW_CAPPED if capped else T_RENEW_OK,
-                    "ip": ip,
-                    "message": "续租成功：%s 租约至 %s%s"
-                    % (fmt_ipv4(ip), from_epoch(new_expiry),
-                       "（最多延到交接时刻）" if capped else "")}
+    def _renew_locked(self, conn, client, ip, now):
+        """续租规则的唯一实现；手动续租与演练自动续租都走这里。"""
+        lease = conn.execute("SELECT * FROM leases WHERE ip=?", (ip,)).fetchone()
+        if lease is None:
+            raise RuleError("%s 没有租约" % fmt_ipv4(ip))
+        if lease["client"] != client:
+            raise RuleError("%s 的租约属于 %s，不能由 %s 续租"
+                            % (fmt_ipv4(ip), lease["client"], client))
+        if lease["expires_at"] <= now:
+            raise RuleError("%s 的租约已于 %s 到期，需重新确认"
+                            % (fmt_ipv4(ip), from_epoch(lease["expires_at"])))
+        if lease["state"] != "active":
+            raise RuleError("%s 尚未确认，请先确认邀约" % fmt_ipv4(ip))
+
+        duration = int(self.cfg("lease_seconds"))
+        new_expiry = now + duration
+        capped = False
+        handover = None
+        if self.in_retire_range(ip):
+            # 退池生效后：续租最多延到交接时刻
+            handover = int(self.cfg("retire_handover"))
+            if new_expiry > handover:
+                new_expiry = handover
+                capped = True
+        old_expiry = lease["expires_at"]
+        # 封顶后的时刻也不得短于现有到期时刻：续租只能延长，不能缩短租约；
+        # 没有真正延长时按“续租未延长”处理（演练不重排）。
+        if new_expiry <= old_expiry:
+            reason = ("（最多延到交接时刻 %s）" % from_epoch(handover)
+                      if handover is not None else "")
+            return {"ok": True, "type": T_RENEW_OK, "ip": ip, "extended": False,
+                    "expires_at": old_expiry,
+                    "message": "续租未延长：%s 租约仍至 %s%s"
+                    % (fmt_ipv4(ip), from_epoch(old_expiry), reason)}
+        conn.execute(
+            "UPDATE leases SET expires_at=?, lease_until=? WHERE ip=?",
+            (new_expiry, new_expiry, ip))
+        self._event(conn, now, T_RENEW_CAPPED if capped else T_RENEW_OK, ip,
+                    "%s 续租至 %s%s"
+                    % (client, from_epoch(new_expiry),
+                       "（止于交接时刻）" if capped else ""))
+        return {"ok": True, "type": T_RENEW_CAPPED if capped else T_RENEW_OK,
+                "ip": ip, "extended": True, "expires_at": new_expiry,
+                "message": "续租成功：%s 租约至 %s%s"
+                % (fmt_ipv4(ip), from_epoch(new_expiry),
+                   "（最多延到交接时刻）" if capped else "")}
 
     def release(self, client, ip_raw):
         client = (client or "").strip() or "终端"
@@ -640,8 +767,266 @@ class Store:
             conn.execute("DELETE FROM leases WHERE ip=?", (ip,))
             self._event(conn, now, T_RELEASE_OK, ip, "%s 释放" % client)
             extra = "（区间内占用减少）" if self.in_retire_range(ip) else ""
+            self._end_drills_for_lease(
+                conn, ip, lease["gen"], now,
+                END_RELEASED, "%s 主动释放，定时续租演练结束" % client)
             return {"ok": True, "type": T_RELEASE_OK, "ip": ip,
                     "message": "已释放 %s%s" % (fmt_ipv4(ip), extra)}
+
+    # ---------------------------------------------------------- 定时续租演练
+    @staticmethod
+    def _attempt_offsets(remaining):
+        """按剩余时长给出 1/2、7/8 两个偏移（秒），均向上取整。"""
+        return (max(1, math.ceil(remaining / 2)),
+                max(1, math.ceil(7 * remaining / 8)))
+
+    def start_drill(self, client, ip_raw):
+        """对一笔当前有效的租约定时续租演练。"""
+        client = (client or "").strip() or "终端"
+        ip = ipv4_prefix(ip_raw)
+        with self.tx() as conn:
+            now = int(self.cfg("clock"))
+            running = conn.execute(
+                "SELECT id FROM drills WHERE status=?", (DRILL_RUNNING,)).fetchone()
+            if running is not None:
+                raise RuleError("已有进行中的演练（#%d）；它会随租约释放或到期结束，"
+                                "结束后才能开新演练" % running["id"])
+            lease = conn.execute("SELECT * FROM leases WHERE ip=?", (ip,)).fetchone()
+            if lease is None:
+                raise RuleError("%s 没有租约，无法启用演练" % fmt_ipv4(ip))
+            if lease["client"] != client:
+                raise RuleError("%s 的租约属于 %s，不能由 %s 启用演练"
+                                % (fmt_ipv4(ip), lease["client"], client))
+            if lease["state"] != "active" or lease["expires_at"] <= now:
+                raise RuleError("%s 没有有效租约（需先确认且未到期），无法启用演练"
+                                % fmt_ipv4(ip))
+            cur = conn.execute(
+                "INSERT INTO drills(ip, gen, client, status, connected, "
+                "started_at) VALUES(?,?,?,?,1,?)",
+                (ip, lease["gen"], client, DRILL_RUNNING, now))
+            drill_id = cur.lastrowid
+            remaining = lease["expires_at"] - now
+            for stage, offset in zip(("half", "seven_eighth"),
+                                     self._attempt_offsets(remaining)):
+                conn.execute(
+                    "INSERT INTO drill_attempts(drill_id, stage, due_at, status) "
+                    "VALUES(?,?,?,?)", (drill_id, stage, now + offset, ATT_PENDING))
+            self._event(conn, now, "drill-start", ip,
+                        "%s 的定时续租演练开始：剩余 %d 秒，将在 %d 秒（1/2）与 "
+                        "%d 秒（7/8）后尝试续租"
+                        % (client, remaining, *self._attempt_offsets(remaining)))
+            return {"ok": True, "id": drill_id, "ip": ip,
+                    "message": "定时续租演练已启用：%s（%s），剩余 %d 秒"
+                    % (fmt_ipv4(ip), client, remaining)}
+
+    def set_drill_link(self, connected):
+        """模拟终端与 DHCP 服务断开（0）/ 恢复（1）。"""
+        with self.tx() as conn:
+            now = int(self.cfg("clock"))
+            row = conn.execute(
+                "SELECT * FROM drills WHERE status=? ORDER BY id DESC LIMIT 1",
+                (DRILL_RUNNING,)).fetchone()
+            if row is None:
+                raise RuleError("没有进行中的演练，无法切换连接状态")
+            wanted = 1 if connected else 0
+            if row["connected"] == wanted:
+                raise RuleError("终端当前已是%s状态"
+                                % ("连接" if wanted else "断开"))
+            conn.execute("UPDATE drills SET connected=? WHERE id=?",
+                         (wanted, row["id"]))
+            word = "恢复与 DHCP 服务的连接" if wanted else "与 DHCP 服务断开"
+            self._event(conn, now, "drill-link", row["ip"],
+                        "%s %s" % (row["client"], word))
+            return {"ok": True, "connected": bool(wanted),
+                    "message": "已模拟%s" % word}
+
+    def _end_drills_for_lease(self, conn, ip, gen, now, reason, detail):
+        """结束绑定到指定 (ip, gen) 租约的进行中演练，未到点的尝试作废。"""
+        rows = conn.execute(
+            "SELECT id FROM drills WHERE status=? AND ip=? AND gen=?",
+            (DRILL_RUNNING, ip, gen)).fetchall()
+        for r in rows:
+            self._end_drill(conn, r["id"], now, reason, detail)
+
+    def _end_drill(self, conn, drill_id, now, reason, detail,
+                   skip_pending=True):
+        conn.execute(
+            "UPDATE drills SET status=?, ended_at=?, end_reason=? WHERE id=?",
+            (DRILL_ENDED, now, reason, drill_id))
+        if skip_pending:
+            conn.execute(
+                "UPDATE drill_attempts SET status=?, detail=? "
+                "WHERE drill_id=? AND status=?",
+                (ATT_SKIPPED, "演练结束，未到点的尝试作废", drill_id, ATT_PENDING))
+        self._event(conn, now, "drill-end",
+                    conn.execute("SELECT ip FROM drills WHERE id=?",
+                                 (drill_id,)).fetchone()["ip"], detail)
+
+    def _reschedule_attempts(self, conn, drill_id, now, remaining):
+        """续租延长后，旧尝试作废，从办理时刻按新剩余时长重排。"""
+        conn.execute(
+            "UPDATE drill_attempts SET status=?, detail=? "
+            "WHERE drill_id=? AND status=?",
+            (ATT_SKIPPED, "租约已延长，按新时长重排", drill_id, ATT_PENDING))
+        for stage, offset in zip(("half", "seven_eighth"),
+                                 self._attempt_offsets(remaining)):
+            conn.execute(
+                "INSERT INTO drill_attempts(drill_id, stage, due_at, status) "
+                "VALUES(?,?,?,?)", (drill_id, stage, now + offset, ATT_PENDING))
+
+    def _expire_drills(self, conn, target):
+        """窗口内尝试办完后兜底：租约已到期 / 原地址易主的演练一律结束。
+
+        断线会让两个尝试都失败且不重排，之后时钟越过到期时刻时由这里收尾，
+        保证“租约释放或到期就结束演练”。
+        """
+        for d in conn.execute(
+                "SELECT * FROM drills WHERE status=?", (DRILL_RUNNING,)).fetchall():
+            lease = conn.execute(
+                "SELECT * FROM leases WHERE ip=?", (d["ip"],)).fetchone()
+            if lease is None or lease["gen"] != d["gen"]:
+                self._end_drill(
+                    conn, d["id"], target, END_REGRANTED,
+                    "%s 的原地址 %s 已重新发放，演练结束"
+                    % (d["client"], fmt_ipv4(d["ip"])))
+            elif lease["expires_at"] <= target:
+                self._end_drill(
+                    conn, d["id"], target, END_EXPIRED,
+                    "%s 的租约 %s 已于 %s 到期，演练结束"
+                    % (d["client"], fmt_ipv4(d["ip"]),
+                       from_epoch(lease["expires_at"])))
+
+    def _process_drill_window(self, conn, target):
+        """快进到 target 的同一事务内，依次办完进行中演练途中所有到点尝试。
+
+        每次循环都重新读库，因此“续租延长后重排出的新尝试落在同一窗口内”
+        也能在本次快进中继续办完。
+        """
+        while True:
+            drill = conn.execute(
+                "SELECT * FROM drills WHERE status=? ORDER BY id LIMIT 1",
+                (DRILL_RUNNING,)).fetchone()
+            if drill is None:
+                return
+            attempt = conn.execute(
+                "SELECT * FROM drill_attempts WHERE drill_id=? AND status=? "
+                "AND due_at<=? ORDER BY due_at, id LIMIT 1",
+                (drill["id"], ATT_PENDING, target)).fetchone()
+            if attempt is None:
+                return
+            at = attempt["due_at"]
+            self._set(conn, "clock", at)
+            lease = conn.execute(
+                "SELECT * FROM leases WHERE ip=?", (drill["ip"],)).fetchone()
+            # 原地址已易主（释放后重新发给别人）：旧演练不得续新租约
+            if lease is None or lease["gen"] != drill["gen"]:
+                conn.execute(
+                    "UPDATE drill_attempts SET status=?, result=?, detail=? "
+                    "WHERE id=?",
+                    (ATT_FAILED, END_REGRANTED,
+                     "原地址已重新发放给别的租约，旧演练不能续它", attempt["id"]))
+                self._end_drill(conn, drill["id"], at, END_REGRANTED,
+                                "%s 的原地址 %s 已重新发放，演练结束"
+                                % (drill["client"], fmt_ipv4(drill["ip"])))
+                continue
+            # 撞上到期时刻：先判地址失效，尝试本身不再办理
+            if lease["expires_at"] <= at:
+                conn.execute(
+                    "UPDATE drill_attempts SET status=?, result=?, detail=? "
+                    "WHERE id=?",
+                    (ATT_FAILED, END_EXPIRED,
+                     "撞上到期时刻，先判地址失效，不再续租", attempt["id"]))
+                self._end_drill(conn, drill["id"], at, END_EXPIRED,
+                                "%s 的租约 %s 已于 %s 到期，演练结束"
+                                % (drill["client"], fmt_ipv4(drill["ip"]),
+                                   from_epoch(lease["expires_at"])))
+                continue
+            if not drill["connected"]:
+                # 断线：续租失败，不重排，原计划保留
+                conn.execute(
+                    "UPDATE drill_attempts SET status=?, result=?, detail=? "
+                    "WHERE id=?",
+                    (ATT_FAILED, ATT_FAIL_DISCONNECTED,
+                     "终端与 DHCP 服务断开，续租失败（不重排）", attempt["id"]))
+                self._event(conn, at, "drill-attempt", drill["ip"],
+                            "定时续租失败：%s 断线，%s 的尝试未送达"
+                            % (fmt_ipv4(drill["ip"]),
+                               "1/2" if attempt["stage"] == "half" else "7/8"))
+                continue
+            try:
+                result = self._renew_locked(
+                    conn, drill["client"], drill["ip"], at)
+            except RuleError as exc:
+                conn.execute(
+                    "UPDATE drill_attempts SET status=?, result=?, detail=? "
+                    "WHERE id=?",
+                    (ATT_FAILED, ATT_FAIL_RULE, str(exc), attempt["id"]))
+                self._event(conn, at, "drill-attempt", drill["ip"],
+                            "定时续租被规则拒绝：%s" % exc)
+                continue
+            if result.get("extended"):
+                remaining = result["expires_at"] - at
+                conn.execute(
+                    "UPDATE drill_attempts SET status=?, result=?, detail=? "
+                    "WHERE id=?",
+                    (ATT_DONE, result["type"], result["message"], attempt["id"]))
+                self._reschedule_attempts(
+                    conn, drill["id"], at, remaining)
+            else:
+                # 办理了但没有延长（如封顶到交接时刻）：不重排，原计划保留
+                conn.execute(
+                    "UPDATE drill_attempts SET status=?, result=?, detail=? "
+                    "WHERE id=?",
+                    (ATT_DONE, result["type"], result["message"], attempt["id"]))
+
+    def drills(self):
+        """页面展示：演练及其尝试记录。"""
+        now = self.clock
+        out = []
+        for d in self._conn().execute(
+                "SELECT * FROM drills ORDER BY id DESC").fetchall():
+            lease = self._conn().execute(
+                "SELECT * FROM leases WHERE ip=?", (d["ip"],)).fetchone()
+            same_gen = lease is not None and lease["gen"] == d["gen"]
+            address_usable = (same_gen and lease["state"] == "active"
+                              and lease["expires_at"] > now)
+            attempts = []
+            for a in self._conn().execute(
+                    "SELECT * FROM drill_attempts WHERE drill_id=? "
+                    "ORDER BY due_at, id", (d["id"],)).fetchall():
+                attempts.append({
+                    "stage": a["stage"],
+                    "stage_text": {"half": "1/2",
+                                   "seven_eighth": "7/8"}.get(a["stage"], a["stage"]),
+                    "due_at": a["due_at"], "due_text": from_epoch(a["due_at"]),
+                    "status": a["status"],
+                    "status_text": ATTEMPT_STATUS_TEXT.get(a["status"], a["status"]),
+                    "result": a["result"],
+                    "result_text": ATTEMPT_RESULT_TEXT.get(a["result"],
+                                                           a["result"] or "—"),
+                    "detail": a["detail"],
+                })
+            latest = next((a for a in reversed(attempts)
+                           if a["status"] in (ATT_DONE, ATT_FAILED)), None)
+            out.append({
+                "id": d["id"], "ip": d["ip"], "ip_text": fmt_ipv4(d["ip"]),
+                "client": d["client"], "gen": d["gen"],
+                "status": d["status"],
+                "status_text": "进行中" if d["status"] == DRILL_RUNNING else "已结束",
+                "connected": bool(d["connected"]),
+                "started_text": from_epoch(d["started_at"]),
+                "ended_text": from_epoch(d["ended_at"]) if d["ended_at"] else "",
+                "end_reason": d["end_reason"],
+                "end_reason_text": END_REASON_TEXT.get(d["end_reason"],
+                                                       d["end_reason"] or "—"),
+                "address_usable": address_usable,
+                "address_gone": not same_gen,
+                "expires_text": from_epoch(lease["expires_at"])
+                                if lease is not None and same_gen else "",
+                "attempts": attempts,
+                "latest": latest,
+            })
+        return out
 
     def auto_renew(self, client):
         client = (client or "").strip() or "终端"
@@ -670,7 +1055,8 @@ class Store:
     def reset(self):
         """清空演练数据，恢复默认配置与当前时钟。"""
         with self.tx() as conn:
-            for table in ("leases", "reservations", "events"):
+            for table in ("leases", "reservations", "events",
+                          "drills", "drill_attempts", "ip_gens"):
                 conn.execute("DELETE FROM %s" % table)
             for key, value in DEFAULT_CONFIG.items():
                 self._set(conn, key, value)
